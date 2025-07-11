@@ -27,13 +27,13 @@ n_steps: ${eval:'round(${env.max_episode_steps} / ${act_steps})'}
 render_num: 0
 
 env:
-  n_envs: 1000
+  n_envs: 1
   name: ${env_name}
   env_type: furniture
   max_episode_steps: 700
   best_reward_threshold_for_success: 1
   specific:
-    headless: true
+    headless: False
     furniture: one_leg
     randomness: low
     normalization_path: ${normalization_path}
@@ -42,7 +42,7 @@ env:
     sparse_reward: True
 
 model:
-  _target_: model.diffusion.diffusion_eval_ft.DiffusionEval
+  _target_: model.diffusion.diffusion_eval.DiffusionEval
   ft_denoising_steps: ${ft_denoising_steps}
   predict_epsilon: True
   denoised_clip_value: 1.0
