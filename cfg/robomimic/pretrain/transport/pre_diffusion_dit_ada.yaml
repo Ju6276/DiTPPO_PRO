@@ -42,10 +42,10 @@ model:
   denoised_clip_value: 1.0
   network:
     _target_: model.diffusion.diffusion_dit_ada.DiTBlockAdaLN
-    time_dim: 128
-    embed_dim: 256
-    depth: 3
-    nhead: 4
+    time_dim: 32
+    embed_dim: 512
+    depth: 8
+    nhead: 8
     cond_dim: ${eval:'${obs_dim} * ${cond_steps}'}
     horizon_steps: ${horizon_steps}
     obs_dim: ${obs_dim}
