@@ -373,7 +373,7 @@ class VisionDiTBlockAdaLN(nn.Module):
         # torch.backends.cuda.enable_flash_sdp(False)
         # torch.backends.cuda.enable_mem_efficient_sdp(False)
         # torch.backends.cuda.enable_math_sdp(True)
-
+        # vision
         self.backbone = backbone
         if augment:
             self.aug = RandomShiftsAug(pad=4)
@@ -391,7 +391,7 @@ class VisionDiTBlockAdaLN(nn.Module):
                     dropout=dropout,
                 )
                 self.compress2 = deepcopy(self.compress1)
-            else:  # TODO: clean up
+            else:
                 self.compress = SpatialEmb(
                     num_patch=self.backbone.num_patch,
                     patch_dim=self.backbone.patch_repr_dim,
@@ -399,7 +399,8 @@ class VisionDiTBlockAdaLN(nn.Module):
                     proj_dim=spatial_emb,
                     dropout=dropout,
                 )
-            visual_feature_dim = spatial_emb * num_img
+            # 计算视觉特征维度
+            vis_feat_dim = spatial_emb * num_img
         else:
             self.compress = nn.Sequential(
                 nn.Linear(self.backbone.repr_dim, visual_feature_dim),
@@ -407,73 +408,107 @@ class VisionDiTBlockAdaLN(nn.Module):
                 nn.Dropout(dropout),
                 nn.ReLU(),
             )
+            # 计算视觉特征维度
+            vis_feat_dim = visual_feature_dim
+        # --- DiTBlockAdaLN 部分参数 ---
+        self.time_net = _TimeNetwork(time_dim, embed_dim)
+        self.act_proj = nn.Sequential(
+            nn.Linear(action_dim, action_dim),
+            nn.GELU(approximate="tanh"),
+            nn.Linear(action_dim, embed_dim),
+        )
+        # condition 总维度 = 视觉特征 + 状态展平
+        cond_dim_total = vis_feat_dim + cond_dim
+        self.cond_proj = nn.Linear(cond_dim_total, embed_dim)
 
-        # 构造底层 DiTBlockAdaLN，cond_dim 加上视觉维度
-        total_cond = cond_dim + visual_feature_dim
-        self.dit = DiTBlockAdaLN(
-            action_dim=action_dim,
-            cond_dim=total_cond,
-            obs_dim=obs_dim,
-            time_dim=time_dim,
-            horizon_steps=horizon_steps,
-            embed_dim=embed_dim,
-            depth=depth,
+        self.pos_enc = _PositionalEncoding(embed_dim)
+        self.dec_pos = nn.Parameter(torch.empty(horizon_steps, 1, embed_dim))
+        nn.init.xavier_uniform_(self.dec_pos)
+
+        # Encoder stack
+        enc_block = _SelfAttnEncoder(
+            d_model=embed_dim,
             nhead=nhead,
             dim_feedforward=dim_feedforward,
             dropout=dropout,
+            activation="gelu",
         )
+        self.encoder = _TransformerEncoder(enc_block, num_layers=depth)
 
-    def forward(self, x, t, cond: dict):
+        # Decoder stack
+        dec_block = _DiTDecoder(
+            d_model=embed_dim,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            activation="gelu",
+        )
+        self.decoder = _TransformerDecoder(dec_block, num_layers=depth)
+
+        # Final layer
+        self.final = _FinalLayer(embed_dim, action_dim)
+
+    def forward(self, x: torch.Tensor, t: torch.Tensor, cond: dict) -> torch.Tensor:
         """
-        x: (B, Ta, Da)
-        t: (B,)
-        cond['state']: (B, To, Do)
-        cond['rgb']:   (B, To, C, H, W)
+        Args:
+            x:     [B, Ta, Da]  动作 tokens
+            cond:  {'state': [B, To, Do] or [B, cond_dim],
+                   'rgb': [B, T_rgb, C, H, W]}
+            t:     [B]  时间步
+        Returns:
+            out: [B, Ta, action_dim]
         """
-        B, To, C, H, W = cond['rgb'].shape
-        # flatten state history
-        state = cond['state'].view(B, -1)
+        B, Ta, Da = x.shape
+        _, T_rgb, C, H, W = cond['rgb'].shape
 
-        # --- 视觉处理开始 ---
-        rgb = cond['rgb'][:, -self.img_cond_steps:]  # 最近 img_cond_steps 帧
+        # --- 1) Flatten 状态 ---
+        state = cond['state']
+        if state.dim() == 3:
+            state = state.view(B, -1)
+        # state now [B, cond_dim]
 
-        # 多图 vs 单图通道拼接
-        if self.num_img > 1:
-            rgb = rgb.reshape(B, To, self.num_img, 3, H, W)
-            rgb = einops.rearrange(rgb, "b t n c h w -> b n (t c) h w")
-        else:
-            rgb = einops.rearrange(rgb, "b t c h w -> b (t c) h w")
-
-        # 转为 float32 以供数据增强
+        # --- 2) 视觉处理 ---
+        rgb = cond['rgb'][:, -self.img_cond_steps:]
+        # convert rgb to float32 for augmentation
         rgb = rgb.float()
-
         if self.num_img > 1:
-            # 双路骨干
+            rgb = rgb.reshape(B, T_rgb, self.num_img, 3, H, W)
+            rgb = einops.rearrange(rgb, "b t n c h w -> b n (t c) h w")
             rgb1, rgb2 = rgb[:, 0], rgb[:, 1]
             if self.augment:
-                rgb1 = self.aug(rgb1)
-                rgb2 = self.aug(rgb2)
-            f1 = self.backbone(rgb1)
-            f2 = self.backbone(rgb2)
-            feat1 = self.compress1(f1, state)
-            feat2 = self.compress2(f2, state)
-            img_feat = torch.cat([feat1, feat2], dim=-1)
+                rgb1, rgb2 = self.aug(rgb1), self.aug(rgb2)
+            feat1 = self.backbone(rgb1)
+            feat2 = self.backbone(rgb2)
+            feat1 = self.compress1(feat1, state)
+            feat2 = self.compress2(feat2, state)
+            vis_feat = torch.cat([feat1, feat2], dim=-1)  # [B, vis_feat_dim]
         else:
-            # 单路骨干
+            rgb = einops.rearrange(rgb, "b t c h w -> b (t c) h w")
             if self.augment:
                 rgb = self.aug(rgb)
-            f = self.backbone(rgb)
+            feat = self.backbone(rgb)
             if isinstance(self.compress, SpatialEmb):
-                img_feat = self.compress(f, state)
+                vis_feat = self.compress(feat, state)
             else:
-                f_flat = f.flatten(1, -1)
-                img_feat = self.compress(f_flat)
-        # --- 视觉处理结束 ---
+                vis_feat = feat.flatten(1)
+                vis_feat = self.compress(vis_feat)  # [B, vis_feat_dim]
 
-        # concatenate state and image features
-        full_cond = torch.cat([state, img_feat], dim=-1)
-        # forward through DiTBlockAdaLN
-        return self.dit(x, t, {'state': full_cond})
+        # --- 3) 拼接条件向量 ---
+        cond_vec = torch.cat([vis_feat, state], dim=-1)  # [B, cond_dim_total]
 
-#h shape: torch.Size([256, 4, 256]), t_emb shape: torch.Size([256, 256]), cond_vec shape: torch.Size([256, 256])
-#final out shape: torch.Size([256, 4, 7])
+        # --- 4) DiTBlockAdaLN 流程 ---
+        t_emb = self.time_net(t)               # [B, embed_dim]
+        x_tok = self.act_proj(x)               # [B, Ta, embed_dim]
+        c_tok = self.cond_proj(cond_vec)       # [B, embed_dim]
+
+        src = (x_tok + c_tok.unsqueeze(1)).transpose(0, 1)  # [Ta, B, E]
+        pos = self.pos_enc(src)                            # [Ta, B, E]
+        enc_outs = self.encoder(src, pos)                  # list of [Ta, B, E]
+
+        h = src + self.dec_pos                              # [Ta, B, E]
+        for i, dec in enumerate(self.decoder.layers):
+            h = dec(h, t_emb, enc_outs[i])
+
+        h = h.transpose(0, 1)                               # [B, Ta, embed_dim]
+        out = self.final(h, t_emb, enc_outs[-1].mean(0))    # [B, Ta, action_dim]
+        return out
