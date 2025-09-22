@@ -43,7 +43,7 @@ model:
     time_dim: 32
     embed_dim: 512
     depth: 8
-    n_heads: 8
+    nhead: 8
     cond_dim: ${eval:'${obs_dim} * ${cond_steps}'}
     horizon_steps: ${horizon_steps}
     obs_dim: ${obs_dim}

@@ -494,6 +494,7 @@ class VisionDiTBlockAdaLN(nn.Module):
                 vis_feat = self.compress(vis_feat)  # [B, vis_feat_dim]
 
         # --- 3) 拼接条件向量 ---
+        
         cond_vec = torch.cat([vis_feat, state], dim=-1)  # [B, cond_dim_total]
 
         # --- 4) DiTBlockAdaLN 流程 ---
